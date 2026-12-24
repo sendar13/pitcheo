@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mecánica de pitcheo</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{--verde:#10291f;--tiza:#f2efe4;--luz:#ffd23f;--arcilla:#c8553d}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:#000;color:var(--tiza);font:500 17px 'Barlow Condensed','Arial Narrow',sans-serif;overflow:hidden}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+.espejo{transform:scaleX(-1)}
+header,footer{position:fixed;left:0;right:0;z-index:2;background:rgba(16,41,31,.88);padding:8px}
+header{top:0;padding-top:calc(8px + env(safe-area-inset-top))}
+footer{bottom:0;padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+#metricas{display:grid;grid-template-columns:repeat(4,1fr);text-align:center;font-size:14px}
+#metricas b{display:block;font-size:30px;color:var(--luz)}
+#estado{text-align:center;margin-top:4px}
+.fila{display:flex;gap:6px}
+button{flex:1;min-height:48px;border:1px solid var(--tiza);border-radius:6px;background:var(--verde);color:var(--tiza);font:inherit;font-weight:700}
+button.rec{background:var(--arcilla)}
+button:disabled{opacity:.4}
+#panel{position:fixed;left:0;right:0;bottom:0;max-height:68%;overflow:auto;z-index:3;background:var(--verde);border-top:3px solid var(--luz);padding:14px 14px calc(20px + env(safe-area-inset-bottom))}
+#panel[hidden]{display:none}
+#puntaje{font-size:64px;color:var(--luz);line-height:1}
+h2{font-size:22px;margin:12px 0 4px}
+li{margin:0 0 8px 20px}
+input[type=range]{width:100%;margin:10px 0}
+a{color:var(--luz)}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<canvas id="lienzo"></canvas>
+
+<header>
+  <div id="metricas">
+    <div>Cadera-hombro<b id="mSep">–</b></div>
+    <div>Codo<b id="mCodo">–</b></div>
+    <div>Rodilla del.<b id="mRod">–</b></div>
+    <div>Tronco<b id="mTro">–</b></div>
+  </div>
+  <div id="estado">Cargando el detector…</div>
+</header>
+
+<footer>
+  <div class="fila">
+    <button id="bGrabar" disabled>Grabar</button>
+    <button id="bCamara" disabled>Cambiar cámara</button>
+  </div>
+  <div class="fila" style="margin-top:6px">
+    <button id="bVideo" disabled>Cargar video</button>
+    <button id="bBrazo">Derecho (RHP)</button>
+  </div>
+  <input type="file" id="archivo" accept="video/*" hidden>
+</footer>
+
+<section id="panel" hidden>
+  <div id="puntaje"></div>
+  <div id="informe"></div>
+  <h2>Corregir los momentos</h2>
+  <p>Mueve la barra hasta el cuadro correcto y márcalo.</p>
+  <input type="range" id="barra" min="0" value="0">
+  <div class="fila">
+    <button id="bPisada">Marcar pisada</button>
+    <button id="bSuelta">Marcar suelta</button>
+  </div>
+  <div class="fila" style="margin-top:6px">
+    <button id="bCerrar">Cerrar</button>
+  </div>
+  <p id="descarga" style="margin-top:10px"></p>
+</section>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('video'), lienzo = $('lienzo'), ctx = lienzo.getContext('2d');
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODELO = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+
+let detector, flujo, grabador, cuadros = [], pisada = 0, suelta = 0;
+let lado = 'environment', zurdo = false, grabando = false, analizando = false, reloj = 0;
+
+const estado = t => $('estado').textContent = t;
+
+/* ---------- Geometría ---------- */
+const resta = (a,b) => ({x:a.x-b.x, y:a.y-b.y, z:(a.z||0)-(b.z||0)});
+const medio = (a,b) => ({x:(a.x+b.x)/2, y:(a.y+b.y)/2, z:(a.z+b.z)/2});
+const largo = v => Math.hypot(v.x, v.y, v.z);
+// Ángulo interior en b (180° = extremidad recta)
+function angulo(a,b,c){
+  const u = resta(a,b), v = resta(c,b);
+  const cos = (u.x*v.x + u.y*v.y + u.z*v.z) / (largo(u)*largo(v) || 1);
+  return Math.acos(Math.max(-1, Math.min(1, cos))) * 180/Math.PI;
+}
+// Giro de una línea vista desde arriba (plano x-z)
+const giro = (a,b) => Math.atan2(b.z-a.z, b.x-a.x) * 180/Math.PI;
+const dif = (a,b) => ((a-b+540) % 360) - 180;
+
+// Índices de MediaPipe según el brazo del pitcher
+function idx(){
+  return zurdo ? {h:11,c:13,m:15, cad:24,rod:26,tob:28}   // lanza izq., pisa con der.
+               : {h:12,c:14,m:16, cad:23,rod:25,tob:27};  // lanza der., pisa con izq.
+}
+function medir(f){
+  const w = f.w, i = idx(), t = resta(medio(w[11],w[12]), medio(w[23],w[24]));
+  return {
+    cadera: giro(w[23],w[24]), hombro: giro(w[11],w[12]),
+    codo: angulo(w[i.h], w[i.c], w[i.m]),
+    rodilla: angulo(w[i.cad], w[i.rod], w[i.tob]),
+    tronco: Math.atan2(Math.hypot(t.x,t.z), -t.y) * 180/Math.PI
+  };
+}
+
+/* ---------- Dibujo y detección ---------- */
+const HUESOS = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+function dibujar(p){
+  const W = lienzo.width, H = lienzo.height;
+  ctx.clearRect(0,0,W,H);
+  if(!p) return;
+  ctx.lineWidth = Math.max(3, W/200);
+  ctx.strokeStyle = '#ffd23f'; ctx.fillStyle = '#fff';
+  for(const [a,b] of HUESOS){
+    ctx.beginPath(); ctx.moveTo(p[a].x*W, p[a].y*H); ctx.lineTo(p[b].x*W, p[b].y*H); ctx.stroke();
+  }
+  for(const n of new Set(HUESOS.flat())){
+    ctx.beginPath(); ctx.arc(p[n].x*W, p[n].y*H, ctx.lineWidth*1.3, 0, 7); ctx.fill();
+  }
+}
+function detectar(t){
+  if(lienzo.width !== video.videoWidth){ lienzo.width = video.videoWidth; lienzo.height = video.videoHeight; }
+  // MediaPipe exige marcas de tiempo siempre crecientes
+  reloj = Math.max(reloj+1, performance.now());
+  const r = detector.detectForVideo(video, reloj);
+  const p = r.landmarks[0], w = r.worldLandmarks[0];
+  dibujar(p);
+  if(!p) return null;
+  const m = medir({w});
+  $('mSep').textContent = Math.round(Math.abs(dif(m.cadera,m.hombro)))+'°';
+  $('mCodo').textContent = Math.round(m.codo)+'°';
+  $('mRod').textContent = Math.round(m.rodilla)+'°';
+  $('mTro').textContent = Math.round(m.tronco)+'°';
+  // p en píxeles para medir velocidades; w en metros para ángulos
+  return {t, w, p, px: p.map(q => ({x:q.x*lienzo.width, y:q.y*lienzo.height, v:q.visibility}))};
+}
+
+let ultimo = -1;
+function bucle(){
+  if(flujo && !analizando && video.readyState >= 2 && video.currentTime !== ultimo){
+    ultimo = video.currentTime;
+    const f = detectar(performance.now()/1000);
+    if(grabando && f) cuadros.push(f);
+  }
+  requestAnimationFrame(bucle);
+}
+
+/* ---------- Cámara ---------- */
+function apagar(){ flujo?.getTracks().forEach(t => t.stop()); flujo = null; video.srcObject = null; }
+async function encender(){
+  apagar();
+  if(!navigator.mediaDevices){ estado('La cámara necesita abrir esta página con https. Puedes cargar un video.'); return false; }
+  try{
+    flujo = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:lado}, width:{ideal:1280}, frameRate:{ideal:60}}});
+    video.removeAttribute('src'); video.srcObject = flujo; await video.play();
+    video.classList.toggle('espejo', lado==='user'); lienzo.classList.toggle('espejo', lado==='user');
+    estado('Coloca el teléfono de lado, con todo el cuerpo visible');
+    return true;
+  }catch(e){ estado('No se pudo abrir la cámara. Revisa el permiso o carga un video.'); return false; }
+}
+
+$('bGrabar').onclick = async () => {
+  const b = $('bGrabar');
+  if(!grabando){
+    if(!flujo && !(await encender())) return;
+    cuadros = []; grabando = true; $('panel').hidden = true; $('descarga').textContent = '';
+    b.textContent = 'Detener'; b.className = 'rec'; estado('Grabando: haz un solo lanzamiento');
+    $('bCamara').disabled = $('bVideo').disabled = true;
+    // Guarda también el video, para volver a analizarlo si quieres
+    if(window.MediaRecorder){
+      const partes = []; grabador = new MediaRecorder(flujo);
+      grabador.ondataavailable = e => partes.push(e.data);
+      grabador.onstop = () => {
+        const tipo = grabador.mimeType, a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob(partes,{type:tipo}));
+        a.download = 'lanzamiento.' + (tipo.includes('mp4') ? 'mp4' : 'webm');
+        a.textContent = 'Guardar el video grabado';
+        $('descarga').replaceChildren(a);
+      };
+      grabador.start();
+    }
+  }else{
+    grabando = false; grabador?.stop(); b.textContent = 'Grabar'; b.className = '';
+    $('bCamara').disabled = $('bVideo').disabled = false;
+    apagar(); analizar();
+  }
+};
+$('bCamara').onclick = () => { lado = lado==='user' ? 'environment' : 'user'; encender(); };
+$('bBrazo').onclick = () => {
+  zurdo = !zurdo; $('bBrazo').textContent = zurdo ? 'Zurdo (LHP)' : 'Derecho (RHP)';
+  if(cuadros.length && !grabando && !analizando) analizar();
+};
+
+/* ---------- Video de la galería: se analiza cuadro por cuadro ---------- */
+const ir = t => new Promise(ok => {
+  const fin = () => { clearTimeout(c); video.removeEventListener('seeked',fin); ok(); };
+  const c = setTimeout(fin, 1500);
+  video.addEventListener('seeked', fin); video.currentTime = t;
+});
+$('bVideo').onclick = () => $('archivo').click();
+$('archivo').onchange = async e => {
+  const archivo = e.target.files[0]; e.target.value = '';
+  if(!archivo) return;
+  analizando = true; apagar(); cuadros = []; $('panel').hidden = true; $('descarga').textContent = '';
+  $('bGrabar').disabled = $('bVideo').disabled = $('bCamara').disabled = true;
+  video.classList.remove('espejo'); lienzo.classList.remove('espejo');
+  try{
+    await new Promise((ok,mal) => { video.onloadeddata = ok; video.onerror = mal; video.src = URL.createObjectURL(archivo); video.load(); });
+    await video.play(); video.pause();           // activa los cuadros en iOS
+    const dur = isFinite(video.duration) ? video.duration : 10;
+    const paso = Math.max(1/30, dur/600);
+    for(let t=0.001; t<dur; t+=paso){
+      await ir(t);
+      const f = detectar(t); if(f) cuadros.push(f);
+      estado(`Analizando ${Math.round(t/dur*100)}%`);
+    }
+    analizar();
+  }catch(err){ estado('No se pudo leer ese video. Prueba con un MP4 (H.264) corto.'); }
+  analizando = false;
+  $('bGrabar').disabled = $('bVideo').disabled = $('bCamara').disabled = false;
+};
+
+/* ---------- Detección de pisada y suelta ---------- */
+function velocidad(k, n){
+  const a = cuadros[Math.max(0,k-1)], b = cuadros[Math.min(cuadros.length-1,k+1)];
+  return Math.hypot(b.px[n].x-a.px[n].x, b.px[n].y-a.px[n].y) / (b.t-a.t || 1);
+}
+function analizar(){
+  if(cuadros.length < 10){ estado('No se detectó el cuerpo lo suficiente. Mejora la luz y el encuadre.'); return; }
+  const i = idx();
+  // Suelta: máxima velocidad de la muñeca respecto a la cadera, con la mano arriba
+  let max = 0; suelta = 0;
+  cuadros.forEach((f,k) => {
+    if(f.px[i.m].v < .4 || f.px[i.m].y > f.px[i.cad].y) return;
+    const v = velocidad(k,i.m) - velocidad(k,i.cad);
+    if(v > max){ max = v; suelta = k; }
+  });
+  if(!max){ estado('No se vio el brazo de lanzar. Revisa el ángulo y el brazo elegido.'); return; }
+  // Pisada: retrocede desde la suelta mientras el tobillo delantero esté quieto
+  let tope = 0;
+  for(let k=0;k<=suelta;k++) tope = Math.max(tope, velocidad(k,i.tob));
+  pisada = suelta;
+  while(pisada > 0 && velocidad(pisada-1,i.tob) < tope*.2) pisada--;
+  if(pisada === suelta) pisada = Math.max(0, suelta-5);
+  $('barra').max = cuadros.length-1; $('barra').value = suelta;
+  $('panel').hidden = false; estado('Análisis listo');
+  informar();
+}
+
+/* ---------- Puntaje y recomendaciones ---------- */
+// 100 dentro del rango; baja hasta 0 al alejarse "margen" grados
+const nota = (v,min,max,margen) => Math.max(0, 100 - Math.max(min-v, v-max, 0)/margen*100);
+
+function informar(){
+  const i = idx(), P = medir(cuadros[pisada]), S = medir(cuadros[suelta]);
+  // Máximo layback aproximado: muñeca más atrás respecto a la dirección del tiro
+  const a = cuadros[Math.max(0,suelta-2)].px[i.m], b = cuadros[suelta].px[i.m];
+  let mer = pisada, menor = Infinity;
+  for(let k=pisada;k<suelta;k++){
+    const q = cuadros[k].px, d = (q[i.m].x-q[i.h].x)*(b.x-a.x) + (q[i.m].y-q[i.h].y)*(b.y-a.y);
+    if(d < menor){ menor = d; mer = k; }
+  }
+  const codoMer = medir(cuadros[mer]).codo;
+  // Positivo = las caderas van delante de los hombros
+  const sentido = Math.sign(dif(S.hombro,P.hombro)) || 1;
+  const sep = dif(P.cadera,P.hombro) * sentido;
+  const extiende = S.rodilla - P.rodilla;
+
+  const lista = [
+    {peso:30, n:nota(sep,35,60,30), v:`Separación cadera-hombro en la pisada: ${sep.toFixed(0)}° (meta 35–60°)`,
+     bien:'Las caderas abren antes que los hombros y cargan el torso.',
+     mejora:'Abre la cadera delantera mientras los hombros siguen cerrados. Ejercicio: rocker throws y giros con balón medicinal, 3×8.'},
+    {peso:25, n:Math.max(nota(S.rodilla,150,180,40), extiende>=10?85:0), v:`Rodilla delantera al soltar: ${S.rodilla.toFixed(0)}° (cambio desde la pisada ${extiende.toFixed(0)}°)`,
+     bien:'La pierna delantera frena bien y pasa la energía hacia arriba.',
+     mejora:'Bloquea la pierna delantera: aterriza firme y empuja el suelo para estirar la rodilla al soltar. Ejercicio: lanzamientos de balón medicinal con bloqueo.'},
+    {peso:20, n:nota(codoMer,80,105,35), v:`Codo en máximo layback: ${codoMer.toFixed(0)}° (meta cerca de 90°)`,
+     bien:'El codo está cerca de 90° en el layback.',
+     mejora:'Acerca el codo a 90° en el layback, sin forzarlo. Trabaja el camino del brazo con un entrenador y pelotas suaves.'},
+    {peso:15, n:nota(S.tronco,30,55,30), v:`Inclinación del tronco al soltar: ${S.tronco.toFixed(0)}° (meta 30–55°)`,
+     bien:'El torso llega bien sobre la pierna delantera.',
+     mejora: S.tronco<30 ? 'Lleva el pecho sobre la rodilla delantera al soltar. Ejercicio: towel drill.' : 'Controla la caída del torso y mantén la cabeza estable hacia el home.'},
+    {peso:10, n:nota(S.codo,140,175,40), v:`Codo al soltar: ${S.codo.toFixed(0)}° (lo normal es casi extendido, no 90°)`,
+     bien:'El brazo se extiende al soltar.',
+     mejora:'Deja que el codo se extienda hacia el objetivo al soltar, sin “empujar” la bola.'}
+  ];
+  $('puntaje').textContent = Math.round(lista.reduce((s,m)=>s+m.n*m.peso,0)/100)+'%';
+
+  const bien = lista.filter(m => m.n>=80);
+  const ajustes = lista.filter(m => m.n<80).sort((x,y)=>(100-y.n)*y.peso-(100-x.n)*x.peso).map(m=>m.mejora);
+  const extras = ['Alarga la zancada poco a poco (cerca del 80–90% de tu estatura) sin perder equilibrio.',
+    'Gana fuerza de piernas y cadera: sentadilla búlgara, peso muerto y saltos laterales.',
+    'Graba otro lanzamiento desde el mismo ángulo y compara; mide la velocidad con radar.'];
+  const li = a => a.map(t=>`<li>${t}</li>`).join('');
+  $('informe').innerHTML =
+    `<h2>Lo que haces bien</h2><ul>${li(bien.length ? bien.map(m=>m.bien) : ['Ya tienes una base medida para comparar.'])}</ul>
+     <h2>3 ajustes para ganar velocidad</h2><ol>${li(ajustes.concat(extras).slice(0,3))}</ol>
+     <h2>Tus ángulos</h2><ul>${li(lista.map(m=>m.v))}</ul>
+     <p>Es una estimación con una sola cámara. Si sientes dolor en el brazo, para y consulta a un médico deportivo.</p>`;
+}
+
+/* ---------- Corrección manual ---------- */
+$('barra').oninput = async () => {
+  const f = cuadros[+$('barra').value];
+  if(video.getAttribute('src')) await ir(f.t);
+  dibujar(f.p);
+  estado(`Cuadro ${+$('barra').value+1} de ${cuadros.length}`);
+};
+$('bPisada').onclick = () => {
+  const k = +$('barra').value;
+  if(k >= suelta){ estado('La pisada debe ir antes de la suelta'); return; }
+  pisada = k; informar(); estado('Pisada marcada');
+};
+$('bSuelta').onclick = () => {
+  const k = +$('barra').value;
+  if(k <= pisada){ estado('La suelta debe ir después de la pisada'); return; }
+  suelta = k; informar(); estado('Suelta marcada');
+};
+$('bCerrar').onclick = () => $('panel').hidden = true;
+
+/* ---------- Arranque ---------- */
+try{
+  const { PoseLandmarker, FilesetResolver } = await import(CDN + '/vision_bundle.mjs');
+  const archivos = await FilesetResolver.forVisionTasks(CDN + '/wasm');
+  const crear = delegate => PoseLandmarker.createFromOptions(archivos, {baseOptions:{modelAssetPath:MODELO, delegate}, runningMode:'VIDEO', numPoses:1});
+  detector = await crear('GPU').catch(() => crear('CPU'));
+  $('bGrabar').disabled = $('bVideo').disabled = $('bCamara').disabled = false;
+  bucle(); encender();
+}catch(e){ estado('No se pudo cargar MediaPipe. Revisa tu internet y recarga.'); }
+</script>
+</body>
+</html>
